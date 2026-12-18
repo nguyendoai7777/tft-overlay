@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+.cargo/tmp/*
+!.cargo/tmp/.gitignore
+.claude/settings.local.json
+.DS_Store
+Thumbs.db

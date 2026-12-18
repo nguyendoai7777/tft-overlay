@@ -1,0 +1,16 @@
+[package]
+name = "tft-overlay-core"
+description = "Lõi thuần của tft-overlay: thống kê reroll, cấu hình, lịch sử trận và i18n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true
