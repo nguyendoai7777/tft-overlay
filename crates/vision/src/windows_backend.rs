@@ -1,297 +1,230 @@
-//! Backend Windows (`#[cfg(target_os = "windows")]`): phát hiện cửa sổ TFT foreground, chụp vùng ROI
-//! bằng GDI `BitBlt`, lắng nghe cạnh nhấn phím chỉ đọc qua `GetAsyncKeyState`, và poll LCU API local.
+//! Backend Windows: vòng lặp chụp HUD liên tục khi game foreground, ghép với phím / click thành sự kiện roll.
 
-use std::mem::size_of;
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tft_overlay_core::config::Config;
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleBitmap,
-    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-    SRCCOPY, SelectObject,
-};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowTextW,
-};
 
-use crate::detector::{RollDetector, RollSample};
+use crate::detector::{Observation, RollTracker};
 use crate::lcu::MatchLifecycleTracker;
-use crate::roi::compute_rois;
-use crate::windows_lcu;
-use crate::{Rect, RgbaImage, TrackerEvent};
+use crate::roi::{HudRois, compute_rois};
+use crate::windows_capture::{capture_screen_rect, foreground_tft_rect};
+use crate::windows_input::{self, HookSignal};
+use crate::{Rect, RgbaImage, TrackerEvent, windows_lcu};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
-const AFTER_ROLL_DELAY: Duration = Duration::from_millis(160);
+/// Nhịp chụp khi game đang mở: đủ dày để thấy từng shop khi bấm liên thanh.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const IDLE_INTERVAL: Duration = Duration::from_millis(150);
 const LCU_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const GAME_TITLE_PREFIX: &str = "League of Legends";
+/// Vừa quay lại game thì màn hình còn có thể là cửa sổ cũ hoặc khung hình cũ: chưa lấy làm mốc shop.
+const CAPTURE_GRACE: Duration = Duration::from_millis(250);
+/// Bỏ qua sự kiện sát lúc chuyển cửa sổ: chúng có thể thuộc cửa sổ trước.
+const INPUT_GRACE: Duration = Duration::from_millis(500);
+/// Game mở chừng này, Windows có ghi nhận phím / chuột mà hook không nhận được gì ⇒ bị chặn.
+const INPUT_BLOCKED_AFTER: Duration = Duration::from_secs(8);
 
 pub fn spawn(config: Arc<RwLock<Config>>, tx: mpsc::Sender<TrackerEvent>) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&stop);
+    let signals = windows_input::spawn(Arc::clone(&stop));
 
+    let (lcu_stop, lcu_tx) = (Arc::clone(&stop), tx.clone());
+    thread::Builder::new()
+        .name("tft-lcu".into())
+        .spawn(move || run_lcu_loop(lcu_tx, lcu_stop))
+        .ok();
+
+    let vision_stop = Arc::clone(&stop);
     thread::Builder::new()
         .name("tft-vision".into())
-        .spawn(move || run_loop(config, tx, stop_flag))
+        .spawn(move || run_vision_loop(config, signals, tx, vision_stop))
         .ok();
 
     stop
 }
 
-fn run_loop(config: Arc<RwLock<Config>>, tx: mpsc::Sender<TrackerEvent>, stop: Arc<AtomicBool>) {
-    let mut detector = RollDetector::default();
+/// Hỏi LCU ở luồng riêng: một lần gọi có thể chờ tới vài trăm ms, để chung sẽ lỡ khung hình shop.
+fn run_lcu_loop(tx: mpsc::Sender<TrackerEvent>, stop: Arc<AtomicBool>) {
     let mut lifecycle = MatchLifecycleTracker::default();
-    let mut last_lcu_poll = Instant::now() - LCU_POLL_INTERVAL;
-    let mut was_active = false;
-    let mut prev_roll = false;
-    let mut prev_lmb = false;
-    let mut prev_lock = false;
-    let mut prev_toggle = false;
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(phase) = windows_lcu::poll_phase()
+            && let Some(event) = lifecycle.on_phase(phase)
+            && tx.send(event).is_err()
+        {
+            return;
+        }
+        thread::sleep(LCU_POLL_INTERVAL);
+    }
+}
+
+/// Hook có nhận được sự kiện nào kể từ khi game lên foreground không.
+struct InputProbe {
+    since: Instant,
+    /// (số sự kiện hook, mốc input của Windows) lúc bắt đầu theo dõi.
+    at_start: Option<(u32, u32)>,
+    alive: bool,
+    blocked: bool,
+}
+
+impl InputProbe {
+    /// `alive`: hook đã từng nhận được sự kiện khi game đang mở, không cần dò lại.
+    fn new(alive: bool) -> Self {
+        Self { since: Instant::now(), at_start: None, alive, blocked: false }
+    }
+
+    /// Trả `Some(false)` một lần khi nhận được sự kiện đầu tiên, `Some(true)` một lần khi đã chờ quá lâu.
+    fn poll(&mut self, events_seen: u32, last_input: u32) -> Option<bool> {
+        let elapsed = self.since.elapsed();
+        if self.alive || elapsed < INPUT_GRACE {
+            return None;
+        }
+        let (events_before, input_before) = *self.at_start.get_or_insert((events_seen, last_input));
+        if events_before != events_seen {
+            self.alive = true;
+            self.blocked = false;
+            return Some(false);
+        }
+        if !self.blocked && elapsed >= INPUT_BLOCKED_AFTER && input_before != last_input {
+            self.blocked = true;
+            return Some(true);
+        }
+        None
+    }
+}
+
+fn run_vision_loop(
+    config: Arc<RwLock<Config>>,
+    signals: mpsc::Receiver<HookSignal>,
+    tx: mpsc::Sender<TrackerEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut tracker = RollTracker::default();
+    let mut session: Option<InputProbe> = None;
+    let mut hook_works = false;
+    #[cfg(debug_assertions)]
+    let mut recorder = crate::debug_recorder::Recorder::new();
 
     while !stop.load(Ordering::Relaxed) {
+        let frame_start = Instant::now();
         let cfg = config.read().map(|g| g.clone()).unwrap_or_default();
-        let roll_vk = key_name_to_vk(&cfg.normalized_roll_key());
-        let lock_vk = key_name_to_vk(&cfg.lock_key.trim().to_ascii_uppercase());
-        let toggle_vk = key_name_to_vk(&cfg.toggle_overlay_key.trim().to_ascii_uppercase());
+        windows_input::set_keys(&cfg);
 
-        // Phím tắt toàn cục cho overlay (kể cả khi đang click-through).
-        let lock_down = is_vk_down(lock_vk);
-        if lock_down && !prev_lock {
-            let _ = tx.send(TrackerEvent::ToggleClickThrough);
+        let window = foreground_tft_rect();
+        if window.is_some() != session.is_some() {
+            tracker.reset();
+            session = window.map(|_| InputProbe::new(hook_works));
+            let _ = tx.send(TrackerEvent::GameActive(window.is_some()));
+            #[cfg(debug_assertions)]
+            recorder.note(&format!("ACTIVE {window:?}"));
         }
-        prev_lock = lock_down;
+        let rois = window.map(compute_rois);
 
-        let toggle_down = is_vk_down(toggle_vk);
-        if toggle_down && !prev_toggle {
-            let _ = tx.send(TrackerEvent::ToggleVisibility);
-        }
-        prev_toggle = toggle_down;
-
-        // Poll LCU mỗi 2 giây để tự phát hiện vào/thoát trận.
-        if last_lcu_poll.elapsed() >= LCU_POLL_INTERVAL {
-            last_lcu_poll = Instant::now();
-            if let Some(phase) = windows_lcu::poll_phase()
-                && let Some(ev) = lifecycle.on_phase(phase)
+        if let (Some(probe), Some(rois)) = (session.as_mut(), rois) {
+            if let Some(blocked) = probe.poll(windows_input::events_seen(), windows_input::last_system_input()) {
+                let _ = tx.send(TrackerEvent::InputBlocked(blocked));
+                #[cfg(debug_assertions)]
+                recorder.note(&format!("INPUT_BLOCKED {blocked}"));
+            }
+            hook_works |= probe.alive;
+            tracker.set_count_without_press(probe.blocked);
+            if probe.since.elapsed() >= CAPTURE_GRACE
+                && let Some((shop, refresh)) = capture_hud(rois)
             {
-                let _ = tx.send(ev);
+                let seen = tracker.observe(&shop, &refresh, Instant::now());
+                if let Observation::Roll(kind) = seen {
+                    let _ = tx.send(TrackerEvent::RollDetected(kind));
+                }
+                #[cfg(debug_assertions)]
+                recorder.frame(seen, tracker.last_price_tag(), &shop, &refresh);
             }
         }
 
-        let active_rect = foreground_tft_rect();
-        let is_active = active_rect.is_some();
-        if is_active != was_active {
-            was_active = is_active;
-            let _ = tx.send(TrackerEvent::GameActive(is_active));
-        }
-
-        if let Some(win_rect) = active_rect {
-            let rois = compute_rois(win_rect, cfg.roi_offset);
-            let roll_down = is_vk_down(roll_vk);
-            let lmb_down = is_vk_down(VK_LBUTTON as i32);
-
-            let key_edge = roll_down && !prev_roll;
-            let click_edge = lmb_down
-                && !prev_lmb
-                && cursor_pos().is_some_and(|(cx, cy)| rois.refresh_button.contains(cx, cy));
-
-            prev_roll = roll_down;
-            prev_lmb = lmb_down;
-
-            if (key_edge || click_edge)
-                && let (Some(refresh_before), Some(shop_before)) = (
-                    capture_screen_rect(rois.refresh_button),
-                    capture_screen_rect(rois.shop_strip),
-                )
-            {
-                thread::sleep(AFTER_ROLL_DELAY);
-                if let Some(shop_after) = capture_screen_rect(rois.shop_strip) {
-                    let sample = RollSample {
-                        refresh_before,
-                        shop_before,
-                        shop_after,
-                    };
-                    if let Some(kind) = detector.evaluate(&sample, Instant::now()) {
-                        let _ = tx.send(TrackerEvent::RollDetected(kind));
+        let interval = if rois.is_some() { FRAME_INTERVAL } else { IDLE_INTERVAL };
+        let wait = interval.saturating_sub(frame_start.elapsed()).max(Duration::from_millis(1));
+        let mut next = signals.recv_timeout(wait);
+        loop {
+            match next {
+                Ok(signal) => {
+                    if let Some(press) = handle_signal(signal, rois, &tx) {
+                        tracker.press(Instant::now());
+                        #[cfg(debug_assertions)]
+                        recorder.note(&format!("PRESS {press}"));
+                        #[cfg(not(debug_assertions))]
+                        let _ = press;
                     }
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
-        } else {
-            prev_roll = false;
-            prev_lmb = false;
+            next = signals.try_recv().map_err(|_| mpsc::RecvTimeoutError::Timeout);
         }
-
-        thread::sleep(POLL_INTERVAL);
     }
 }
 
-fn is_vk_down(vk: i32) -> bool {
-    if vk <= 0 {
-        return false;
-    }
-    // SAFETY: GetAsyncKeyState chỉ đọc trạng thái phím của Win32.
-    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
-}
-
-fn cursor_pos() -> Option<(i32, i32)> {
-    let mut pt = POINT { x: 0, y: 0 };
-    // SAFETY: `pt` là con trỏ hợp lệ trên stack.
-    let ok = unsafe { GetCursorPos(&mut pt) };
-    if ok != 0 { Some((pt.x, pt.y)) } else { None }
-}
-
-fn foreground_tft_rect() -> Option<Rect> {
-    // SAFETY: truy vấn tiêu đề, kích thước client và quy đổi sang toạ độ màn hình toàn cục.
-    unsafe {
-        let hwnd: HWND = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
+/// Xử lý phím tắt overlay; trả tên kiểu bấm nếu đó là một cú yêu cầu roll.
+fn handle_signal(
+    signal: HookSignal,
+    rois: Option<HudRois>,
+    tx: &mpsc::Sender<TrackerEvent>,
+) -> Option<&'static str> {
+    match signal {
+        HookSignal::ToggleClickThrough => {
+            let _ = tx.send(TrackerEvent::ToggleClickThrough);
+            None
         }
-        let mut buf = [0u16; 256];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len <= 0 {
-            return None;
+        HookSignal::ToggleVisibility => {
+            let _ = tx.send(TrackerEvent::ToggleVisibility);
+            None
         }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
-        if !title.starts_with(GAME_TITLE_PREFIX) {
-            return None;
-        }
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if GetClientRect(hwnd, &mut rc) == 0 {
-            return None;
-        }
-        let mut origin = POINT { x: rc.left, y: rc.top };
-        if ClientToScreen(hwnd, &mut origin) == 0 {
-            return None;
-        }
-        let w = (rc.right - rc.left).max(0) as u32;
-        let h = (rc.bottom - rc.top).max(0) as u32;
-        if w < 640 || h < 360 {
-            return None;
-        }
-        Some(Rect {
-            x: origin.x,
-            y: origin.y,
-            width: w,
-            height: h,
-        })
+        HookSignal::RollKeyDown => rois.map(|_| "key"),
+        HookSignal::LeftClick(x, y) => rois?.refresh_button.contains(x, y).then_some("click"),
     }
 }
 
-fn capture_screen_rect(rect: Rect) -> Option<RgbaImage> {
-    if rect.width == 0 || rect.height == 0 {
-        return None;
-    }
-    // SAFETY: thao tác GDI chuẩn, mọi handle tạo ra đều được giải phóng trước khi trả về.
-    unsafe {
-        let screen_dc = GetDC(null_mut());
-        if screen_dc.is_null() {
-            return None;
-        }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
-            ReleaseDC(null_mut(), screen_dc);
-            return None;
-        }
-        let bitmap = CreateCompatibleBitmap(screen_dc, rect.width as i32, rect.height as i32);
-        if bitmap.is_null() {
-            DeleteDC(mem_dc);
-            ReleaseDC(null_mut(), screen_dc);
-            return None;
-        }
-        let old = SelectObject(mem_dc, bitmap);
-        let blt_ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            rect.width as i32,
-            rect.height as i32,
-            screen_dc,
-            rect.x,
-            rect.y,
-            SRCCOPY,
-        );
-
-        let mut pixels = vec![0u8; (rect.width as usize) * (rect.height as usize) * 4];
-        let mut ok = false;
-        if blt_ok != 0 {
-            let mut info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: rect.width as i32,
-                    biHeight: -(rect.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed()],
-            };
-            let lines = GetDIBits(
-                mem_dc,
-                bitmap,
-                0,
-                rect.height,
-                pixels.as_mut_ptr().cast(),
-                &mut info,
-                DIB_RGB_COLORS,
-            );
-            ok = lines > 0;
-        }
-
-        SelectObject(mem_dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(mem_dc);
-        ReleaseDC(null_mut(), screen_dc);
-
-        if !ok {
-            return None;
-        }
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 255;
-        }
-        Some(RgbaImage {
-            width: rect.width,
-            height: rect.height,
-            pixels,
-        })
-    }
+/// Chụp một lần rồi cắt ra (shop, nút Đổi lại) để cả hai thuộc cùng một khung hình.
+fn capture_hud(rois: HudRois) -> Option<(RgbaImage, RgbaImage)> {
+    let bounds = rois.bounds();
+    let image = capture_screen_rect(bounds)?;
+    let cut = |r: Rect| image.crop((r.x - bounds.x) as u32, (r.y - bounds.y) as u32, r.width, r.height);
+    Some((cut(rois.shop_strip)?, cut(rois.refresh_button)?))
 }
 
-fn key_name_to_vk(key: &str) -> i32 {
-    let bytes = key.as_bytes();
-    if bytes.len() == 1 && (bytes[0].is_ascii_uppercase() || bytes[0].is_ascii_digit()) {
-        return i32::from(bytes[0]);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_player_is_not_mistaken_for_blocked_input() {
+        let long_ago = Instant::now().checked_sub(INPUT_BLOCKED_AFTER).unwrap();
+        let mut probe = InputProbe { since: long_ago, ..InputProbe::new(false) };
+        assert_eq!(probe.poll(7, 100), None);
+        assert_eq!(probe.poll(7, 100), None);
+        assert_eq!(probe.poll(7, 200), Some(true));
+        assert_eq!(probe.poll(8, 300), Some(false));
+        assert!(!probe.blocked);
     }
-    match key {
-        "SPACE" => 0x20,
-        "TAB" => 0x09,
-        "F1" => 0x70,
-        "F2" => 0x71,
-        "F3" => 0x72,
-        "F4" => 0x73,
-        "F5" => 0x74,
-        "F6" => 0x75,
-        "F7" => 0x76,
-        "F8" => 0x77,
-        "F9" => 0x78,
-        "F10" => 0x79,
-        "F11" => 0x7A,
-        "F12" => 0x7B,
-        _ => i32::from(b'D'),
+
+    /// Đo thời gian một lần chụp HUD ở màn thật: `cargo test -p tft-overlay-vision capture_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "chụp màn hình thật"]
+    fn capture_speed() {
+        let rois = compute_rois(Rect { x: 0, y: 0, width: 1920, height: 1080 });
+        let mut tracker = RollTracker::default();
+        let start = Instant::now();
+        for _ in 0..200 {
+            let (shop, refresh) = capture_hud(rois).expect("capture");
+            tracker.observe(&shop, &refresh, Instant::now());
+        }
+        println!("avg per frame: {:?}", start.elapsed() / 200);
+    }
+
+    /// Hook có nhận sự kiện không (rê chuột trong 5 giây): cùng cách chạy, tên `hook_receives_events`.
+    #[test]
+    #[ignore = "cần người rê chuột"]
+    fn hook_receives_events() {
+        let _signals = windows_input::spawn(Arc::new(AtomicBool::new(false)));
+        thread::sleep(Duration::from_secs(5));
+        println!("events seen: {}", windows_input::events_seen());
     }
 }

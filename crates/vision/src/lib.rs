@@ -1,16 +1,22 @@
 //! Lớp nhận diện trạng thái reroll TFT (`tft-overlay-vision`).
 //!
-//! Toàn bộ phần tính toán (`roi`, `diff`, `refresh`, `detector`, `lcu`) là thuần Rust, chạy và test
+//! Toàn bộ phần tính toán (`roi`, `shop`, `refresh`, `detector`, `lcu`) là thuần Rust, chạy và test
 //! được trên mọi OS. Backend chụp màn hình và lắng nghe input chỉ bật trên Windows (`windows_backend`).
 
 pub mod detector;
-pub mod diff;
 pub mod lcu;
 pub mod refresh;
 pub mod roi;
+pub mod shop;
 
 #[cfg(target_os = "windows")]
 mod windows_backend;
+#[cfg(all(target_os = "windows", debug_assertions))]
+mod debug_recorder;
+#[cfg(target_os = "windows")]
+mod windows_capture;
+#[cfg(target_os = "windows")]
+mod windows_input;
 #[cfg(target_os = "windows")]
 mod windows_lcu;
 
@@ -46,6 +52,19 @@ impl RgbaImage {
             && self.height > 0
             && self.pixels.len() == (self.width as usize) * (self.height as usize) * 4
     }
+
+    /// Cắt một vùng con; `None` nếu vùng lọt ra ngoài ảnh.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Option<Self> {
+        if !self.is_valid() || x + width > self.width || y + height > self.height {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for row in y..y + height {
+            let start = ((row * self.width + x) * 4) as usize;
+            pixels.extend_from_slice(&self.pixels[start..start + (width * 4) as usize]);
+        }
+        Some(Self { width, height, pixels })
+    }
 }
 
 /// Khung toạ độ một vùng chữ nhật trên màn hình (pixel vật lý).
@@ -73,6 +92,8 @@ pub enum TrackerEvent {
     RollDetected(RollKind),
     /// Trạng thái cửa sổ game TFT đang foreground hay không.
     GameActive(bool),
+    /// Game đang mở mà hệ thống không giao phím / chuột cho ta (game chạy quyền cao hơn): chỉ đếm được theo hình.
+    InputBlocked(bool),
     /// LCU báo bắt đầu trận mới.
     MatchStarted,
     /// LCU báo kết thúc trận.

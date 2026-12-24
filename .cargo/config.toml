@@ -1,0 +1,3 @@
+# Gộp C runtime vào exe: bản phát hành là một tệp chạy thẳng, máy chưa cài Visual C++ Runtime vẫn mở được.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

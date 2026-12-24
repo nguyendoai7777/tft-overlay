@@ -16,7 +16,7 @@ publish = false
 tft-overlay-core = { path = "crates/core" }
 tft-overlay-vision = { path = "crates/vision" }
 # Repo anh em trong workspace xdesktop (clone cạnh repo này). Font nhúng (D-20).
-materiant = { path = "../materiant", features = ["font-mona-sans", "font-be-vietnam-pro"] }
+materiant = { path = "../materiant", features = ["font-mona-sans"] }
 # Inspector kiểu DevTools (D-25): chỉ bản debug, bản release rỗng.
 devtool = { path = "../materiant/devtool" }
 

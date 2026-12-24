@@ -2,31 +2,38 @@
 
 use materiant::gpui_kit::Window;
 
+/// Lấy `HWND` từ cửa sổ GPUI trên Windows.
+#[cfg(target_os = "windows")]
+fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+
+    // `Window::window_handle` (hàm riêng) trả `AnyWindowHandle` của GPUI ⇒ gọi qua trait cho rõ.
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as HWND),
+        _ => None,
+    }
+}
+
 /// Áp trạng thái click-through + always-on-top cho cửa sổ overlay (Windows).
 #[cfg(target_os = "windows")]
 pub fn set_click_through(window: &Window, enabled: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
+        WS_EX_TRANSPARENT,
     };
 
-    let Ok(handle) = window.window_handle() else {
+    let Some(hwnd) = hwnd(window) else {
         return;
     };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win32.hwnd.get() as HWND;
     // SAFETY: `hwnd` hợp lệ từ cửa sổ GPUI đang sống.
     unsafe {
         let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        ex |= WS_EX_LAYERED as isize;
         if enabled {
-            ex |= WS_EX_TRANSPARENT as isize;
+            ex |= (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
         } else {
-            ex &= !(WS_EX_TRANSPARENT as isize);
+            ex &= !((WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize);
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
         SetWindowPos(
@@ -36,7 +43,7 @@ pub fn set_click_through(window: &Window, enabled: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
         );
     }
 }
@@ -44,20 +51,35 @@ pub fn set_click_through(window: &Window, enabled: bool) {
 /// Ẩn hoặc hiện cửa sổ overlay (Windows).
 #[cfg(target_os = "windows")]
 pub fn set_window_visible(window: &Window, visible: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindowAsync};
 
-    let Ok(handle) = window.window_handle() else {
+    let Some(hwnd) = hwnd(window) else {
         return;
     };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win32.hwnd.get() as HWND;
-    // SAFETY: `hwnd` hợp lệ từ cửa sổ GPUI đang sống.
+    // SAFETY: `hwnd` hợp lệ từ cửa sổ GPUI đang sống; dùng bản Async tránh gọi đồng bộ vào wndproc lúc đang render.
     unsafe {
-        ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        ShowWindowAsync(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+
+/// Tắt khung hệ thống DWM (non-client rendering) để cửa sổ trong suốt bo góc không bị lộ 4 góc vuông.
+#[cfg(target_os = "windows")]
+pub fn remove_system_frame(window: &Window) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
+    };
+
+    if let Some(hwnd) = hwnd(window) {
+        let policy = DWMNCRP_DISABLED;
+        // SAFETY: `hwnd` hợp lệ từ cửa sổ GPUI đang sống; `policy` là biến cục bộ đúng cỡ.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                (&raw const policy).cast(),
+                size_of_val(&policy) as u32,
+            );
+        }
     }
 }
 
@@ -67,3 +89,6 @@ pub fn set_click_through(_window: &Window, _enabled: bool) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_window_visible(_window: &Window, _visible: bool) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn remove_system_frame(_window: &Window) {}

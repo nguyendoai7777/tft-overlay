@@ -52,13 +52,44 @@ if [ -z "${CARGO_TARGET_DIR:-}" ]; then
 fi
 out="$root/release/tft-overlay"
 
+pack_portable() {
+  local host_os="$1" host_arch="$2"
+  local manifest="$repo/Cargo.toml"
+  local version suffix file stage
+  version="$(tr -d '\r' < "$manifest" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
+  [ -n "$version" ] || { echo "Không đọc được version trong $manifest" >&2; exit 1; }
+  [ -z "$force" ] || cargo clean --release --manifest-path "$manifest" -p tft-overlay -p tft-overlay-core -p tft-overlay-vision -p materiant -p devtool
+  node "$prune" build --release --locked --manifest-path "$manifest" -p tft-overlay
+  local bin="$CARGO_TARGET_DIR/release/tft-overlay"
+  [ -f "$bin" ] || { echo "Thiếu $bin sau khi build." >&2; exit 1; }
+  suffix=""
+  [ -z "$draft" ] || suffix="_draft"
+  file="tft-overlay_${version}_${host_os}_${host_arch}${suffix}.tar.gz"
+  stage="$CARGO_TARGET_DIR/portable-stage"
+  rm -rf "$stage"
+  mkdir -p "$stage/tft-overlay" "$out"
+  cp "$bin" "$stage/tft-overlay/tft-overlay"
+  tar -czf "$out/$file" -C "$stage" tft-overlay
+  rm -rf "$stage"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$out" && sha256sum "$file" > "$file.sha256")
+  else
+    (cd "$out" && shasum -a 256 "$file" > "$file.sha256")
+  fi
+  cat "$out/$file.sha256"
+  printf '\nXong: %s\n' "$out/$file"
+}
+
 if [ "$(uname -s)" = Linux ]; then
   case "${arch:-x64}" in x64|x86_64|amd64) ;; *) echo "Linux chỉ build x64; --arch / --chip chỉ dùng trên macOS." >&2; exit 1 ;; esac
   pkg_script="$repo/packaging/linux/build-deb.sh"
-  [ -f "$pkg_script" ] || { echo "Chưa có script đóng gói Linux: $pkg_script" >&2; exit 1; }
-  mkdir -p "$out"
-  [ -z "$force" ] || cargo clean --release --manifest-path "$repo/Cargo.toml" -p tft-overlay -p materiant -p devtool
-  exec bash "$pkg_script" --out "$out" ${draft:+--draft}
+  if [ -f "$pkg_script" ]; then
+    mkdir -p "$out"
+    [ -z "$force" ] || cargo clean --release --manifest-path "$repo/Cargo.toml" -p tft-overlay -p tft-overlay-core -p tft-overlay-vision -p materiant -p devtool
+    exec bash "$pkg_script" --out "$out" ${draft:+--draft}
+  fi
+  pack_portable linux amd64
+  exit 0
 fi
 
 # macOS: không cờ mà có tty ⇒ hỏi kiến trúc (Enter = máy đang chạy).
@@ -75,9 +106,11 @@ case "${arch:-$host_arch}" in
 esac
 
 pkg_script="$repo/packaging/macos/build-macos.sh"
-[ -f "$pkg_script" ] || { echo "Chưa có script đóng gói macOS: $pkg_script" >&2; exit 1; }
-mkdir -p "$out"
-if [ -n "$force" ]; then
-  cargo clean --release --manifest-path "$repo/Cargo.toml" --target "$triple" -p tft-overlay -p materiant -p devtool
+if [ -f "$pkg_script" ]; then
+  mkdir -p "$out"
+  if [ -n "$force" ]; then
+    cargo clean --release --manifest-path "$repo/Cargo.toml" --target "$triple" -p tft-overlay -p tft-overlay-core -p tft-overlay-vision -p materiant -p devtool
+  fi
+  exec bash "$pkg_script" --arch "$mac_arch" --out "$out" ${draft:+--draft}
 fi
-exec bash "$pkg_script" --arch "$mac_arch" --out "$out" ${draft:+--draft}
+pack_portable macos "$mac_arch"

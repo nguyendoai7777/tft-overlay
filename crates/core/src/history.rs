@@ -42,6 +42,13 @@ impl MatchHistory {
         sum as f32 / self.records.len() as f32
     }
 
+    /// Xoá một trận theo vị trí trong danh sách.
+    pub fn remove(&mut self, index: usize) {
+        if index < self.records.len() {
+            self.records.remove(index);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.records.clear();
     }
@@ -86,5 +93,9 @@ mod tests {
         assert_eq!(h.records.len(), 2);
         assert_eq!(h.records[0].finished_at_unix, 200);
         assert!((h.average_gold_spent() - 30.0).abs() < 0.01);
+        h.remove(5);
+        h.remove(0);
+        assert_eq!(h.records.len(), 1);
+        assert_eq!(h.records[0].finished_at_unix, 100);
     }
 }
