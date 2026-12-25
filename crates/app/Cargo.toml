@@ -32,5 +32,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# Icon + tên + thông tin phát hành của exe Windows (`build.rs`); nền khác không gọi.
+embed-resource = "3"
+
 [lints]
 workspace = true

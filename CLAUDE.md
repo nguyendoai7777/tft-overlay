@@ -33,6 +33,8 @@ quyết định riêng ở `../.agents/rules/decisions-tft-overlay.md` (T-*).
 - Đếm sai: bản debug ghi mốc thời gian + ảnh HUD mỗi lần shop đổi vào `.ignores/rolls/<phiên>/` (gitignore) để đối chiếu.
 - Xem giao diện: `pwsh tft-overlay/tools/ui-check/check.ps1` chụp overlay / thu gọn / cài đặt trên desktop ẩn (chủ dự án đang chơi
   vẫn chạy được). Không mở exe thử từ `.ignores/` (nhãn Low ⇒ bật UAC), không đặt cửa sổ ở toạ độ màn phụ (GPUI mở to cả màn chính).
+- Cửa sổ `PopUp` của GPUI là cửa sổ công cụ, không vào thanh tác vụ / nhóm Apps của Task Manager ⇒ `platform::show_as_app` đổi kiểu.
+  Icon: sửa `packaging/icons/gen-icons.mjs` rồi chạy lại; tên + icon exe nhúng ở `crates/app/build.rs`.
 - Thử hook / tốc độ chụp trên máy thật: `cargo test -p tft-overlay-vision windows_backend -- --ignored --nocapture`.
 
 ## Lệnh

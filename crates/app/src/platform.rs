@@ -62,6 +62,26 @@ pub fn set_window_visible(window: &Window, visible: bool) {
     }
 }
 
+/// Cho cửa sổ vào thanh tác vụ và nhóm Apps của Task Manager: cửa sổ `PopUp` của GPUI là cửa sổ công cụ nên bị cả hai bỏ qua.
+#[cfg(target_os = "windows")]
+pub fn show_as_app(window: &Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindowAsync,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    // SAFETY: `hwnd` hợp lệ từ cửa sổ GPUI đang sống. Windows chỉ đọc lại kiểu cửa sổ lúc nó hiện ra ⇒ ẩn rồi hiện.
+    unsafe {
+        ShowWindowAsync(hwnd, SW_HIDE);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !(WS_EX_TOOLWINDOW as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_APPWINDOW as isize);
+        ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
 /// Tắt khung hệ thống DWM (non-client rendering) để cửa sổ trong suốt bo góc không bị lộ 4 góc vuông.
 #[cfg(target_os = "windows")]
 pub fn remove_system_frame(window: &Window) {
@@ -89,6 +109,9 @@ pub fn set_click_through(_window: &Window, _enabled: bool) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_window_visible(_window: &Window, _visible: bool) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_as_app(_window: &Window) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn remove_system_frame(_window: &Window) {}

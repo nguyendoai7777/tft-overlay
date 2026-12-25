@@ -23,6 +23,13 @@ pub const APP_ID: &str = if cfg!(debug_assertions) {
     "tft-overlay"
 };
 
+/// Tên trên thanh tác vụ và Task Manager.
+const APP_TITLE: &str = if cfg!(debug_assertions) {
+    "TFT Overlay (dev)"
+} else {
+    "TFT Overlay"
+};
+
 fn main() {
     // Exe bị gắn nhãn Low ⇒ xin UAC, tự sửa rồi mở lại; người dùng từ chối thì vẫn chạy, đếm theo hình.
     #[cfg(target_os = "windows")]
@@ -71,6 +78,8 @@ fn main() {
 
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 platform::remove_system_frame(window);
+                window.set_window_title(APP_TITLE);
+                platform::show_as_app(window);
                 let (cfg, hist) = (config.clone(), history.clone());
                 cx.new(|cx| OverlayApp::new(cfg, hist, window, cx))
             });

@@ -5165,6 +5165,7 @@ name = "tft-overlay"
 version = "0.1.0"
 dependencies = [
  "devtool",
+ "embed-resource",
  "log",
  "materiant",
  "raw-window-handle",
